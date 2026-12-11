@@ -6,26 +6,34 @@ import documentsRouter from './routes/documents.routes';
 import chatRouter from './routes/chat.routes';
 
 const app = express();
-const CORS_ORIGIN = process.env.CORS_ORIGIN ?? 'http://localhost:3000';
+
+// Support comma-separated list of allowed origins e.g. "https://foo.vercel.app,https://bar.com"
+const CORS_ORIGINS = (process.env.CORS_ORIGIN ?? 'http://localhost:3000')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
 
 app.use(cors({
   origin: (origin, callback) => {
+    // Allow requests with no origin (server-to-server, curl, Vercel health checks)
+    // and OPTIONS preflights which may have no origin in some clients
     if (!origin) {
-      if (process.env.NODE_ENV === 'production') {
-        callback(new Error('Origin required in production'));
-      } else {
-        callback(null, true);
-      }
+      callback(null, true);
       return;
     }
-    if (origin === CORS_ORIGIN) {
+    if (CORS_ORIGINS.includes(origin)) {
       callback(null, true);
     } else {
       callback(new Error(`CORS: origin ${origin} not allowed`));
     }
   },
   credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
 }));
+
+// Explicitly handle preflight for all routes
+app.options('*', cors());
 app.use(express.json());
 
 app.get('/api/health', (_req, res) => {
