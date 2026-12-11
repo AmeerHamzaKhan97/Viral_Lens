@@ -1,4 +1,14 @@
-import path from 'path';
+// pdf-parse ships CommonJS and its @types definition has call-signature issues
+// with strict mode — import via require to bypass that.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const pdfParse = require('pdf-parse') as (
+  dataBuffer: Buffer,
+  options?: {
+    pagerender?: (pageData: {
+      getTextContent: () => Promise<{ items: { str: string }[] }>;
+    }) => Promise<string>;
+  }
+) => Promise<{ text: string; numpages: number }>;
 
 export class EmptyPdfError extends Error {
   constructor() {
@@ -17,42 +27,18 @@ export interface ExtractResult {
   totalPages: number;
 }
 
-// pdfjs-dist v4+ is ESM-only. We load it via dynamic import from this CJS module.
-// The workerSrc must point to the actual worker file so Node.js can resolve it.
-let pdfjsCache: Awaited<ReturnType<typeof loadPdfJs>> | null = null;
-
-async function loadPdfJs() {
-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-
-  // Resolve the worker path relative to the pdfjs package directory.
-  // require.resolve is available in CJS context (which this compiles to).
-  const pdfjsDir = path.dirname(require.resolve('pdfjs-dist/legacy/build/pdf.mjs'));
-  const workerPath = path.resolve(pdfjsDir, 'pdf.worker.mjs');
-  pdfjs.GlobalWorkerOptions.workerSrc = `file:///${workerPath.replace(/\\/g, '/')}`;
-
-  return pdfjs;
-}
-
-async function getPdfJs() {
-  if (!pdfjsCache) {
-    pdfjsCache = await loadPdfJs();
-  }
-  return pdfjsCache;
-}
-
 export async function extractText(buffer: Buffer): Promise<ExtractResult> {
-  const pdfjs = await getPdfJs();
+  let totalPages: number;
 
-  let pdf: Awaited<ReturnType<typeof pdfjs.getDocument>['promise']>;
-
+  // First pass: validate the PDF and get page count.
   try {
-    const loadingTask = pdfjs.getDocument({
-      data: new Uint8Array(buffer),
-      useWorkerFetch: false,
-      useSystemFonts: true,
-    });
-    pdf = await loadingTask.promise;
+    const meta = await pdfParse(buffer);
+    if (!meta.text || meta.text.trim().length === 0) {
+      throw new EmptyPdfError();
+    }
+    totalPages = meta.numpages;
   } catch (err: unknown) {
+    if (err instanceof EmptyPdfError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.toLowerCase().includes('password')) {
       throw new Error('PDF is password-protected and cannot be processed.');
@@ -60,54 +46,21 @@ export async function extractText(buffer: Buffer): Promise<ExtractResult> {
     throw new Error(`Failed to load PDF: ${msg}`);
   }
 
-  const totalPages = pdf.numPages;
-  const pages: PageText[] = [];
+  // Second pass: collect per-page text via the pagerender callback.
+  const pageTexts: string[] = [];
+  await pdfParse(buffer, {
+    pagerender: (pageData) =>
+      pageData.getTextContent().then((content) => {
+        const text = content.items.map((item) => item.str).join(' ').trim();
+        pageTexts.push(text);
+        return text;
+      }),
+  });
 
-  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-    const page = await pdf.getPage(pageNum);
-    const textContent = await page.getTextContent();
-
-    // Filter to real text items (not TextMarkedContent which has no str/transform)
-    const items = textContent.items.filter(
-      (item): item is (typeof textContent.items)[number] & { str: string; transform: number[] } =>
-        'str' in item && 'transform' in item
-    );
-
-    if (items.length === 0) {
-      pages.push({ pageNumber: pageNum, text: '' });
-      continue;
-    }
-
-    // Sort by y descending (top of page first), then x ascending (left to right)
-    // transform[4] = x, transform[5] = y in the PDF coordinate system
-    items.sort((a, b) => {
-      const yDiff = b.transform[5] - a.transform[5];
-      if (Math.abs(yDiff) > 2) return yDiff;
-      return a.transform[4] - b.transform[4];
-    });
-
-    // Join items; insert newline when y position changes significantly
-    let text = '';
-    let prevY: number | null = null;
-
-    for (const item of items) {
-      const y = item.transform[5];
-      if (prevY !== null && Math.abs(prevY - y) > 5) {
-        text += '\n';
-      } else if (text.length > 0 && !text.endsWith(' ') && !text.endsWith('\n')) {
-        text += ' ';
-      }
-      text += item.str;
-      prevY = y;
-    }
-
-    pages.push({ pageNumber: pageNum, text: text.trim() });
-  }
-
-  const hasText = pages.some((p) => p.text.length > 0);
-  if (!hasText) {
-    throw new EmptyPdfError();
-  }
+  const pages: PageText[] = Array.from({ length: totalPages }, (_, i) => ({
+    pageNumber: i + 1,
+    text: pageTexts[i] ?? '',
+  }));
 
   return { pages, totalPages };
 }
